@@ -33,6 +33,62 @@ final class AccountManager: ObservableObject {
         self.usage = UsageService(backupDir: backupDir)
         ensureBackupDir()
         refresh()
+        bootstrapCredentialsFromAliasKeychain()
+    }
+
+    // MARK: - Keychain credential sidecars
+
+    /// Path to `<name>.credentials` — dumped Keychain value for the account.
+    private func credentialsFile(for name: String) -> URL {
+        backupDir.appendingPathComponent("\(name).credentials")
+    }
+
+    /// Writes the blob to `<name>.credentials` with 0600 perms.
+    private func writeCredentials(_ value: String, for name: String) {
+        let url = credentialsFile(for: name)
+        guard let data = value.data(using: .utf8) else { return }
+        try? data.write(to: url, options: [.atomic, .completeFileProtection])
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private func readCredentials(for name: String) -> String? {
+        let url = credentialsFile(for: name)
+        guard let data = try? Data(contentsOf: url),
+              let s = String(data: data, encoding: .utf8) else { return nil }
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Dumps the CURRENT default Keychain entry (`Claude Code-credentials`)
+    /// into `<name>.credentials`. Called before a swap so the token refreshed
+    /// under the outgoing account gets saved back into its slot.
+    private func captureDefaultKeychain(for name: String) {
+        if let value = KeychainService.read(service: KeychainService.defaultServiceName) {
+            writeCredentials(value, for: name)
+        }
+    }
+
+    /// First-run migration. For each account that doesn't yet have a sidecar,
+    /// try to read the token from `Claude Code-credentials-<hash(~/.claude-<name>)>`
+    /// — the entry the alias flow (`CLAUDE_CONFIG_DIR=~/.claude-<name> claude`)
+    /// populates. This lets existing users upgrade without re-logging in.
+    private func bootstrapCredentialsFromAliasKeychain() {
+        for account in accounts {
+            let sidecar = credentialsFile(for: account.name)
+            if fm.fileExists(atPath: sidecar.path) { continue }
+            let aliasDir = home.appendingPathComponent(".claude-\(account.name)").path
+            let service = KeychainService.serviceName(forConfigDir: aliasDir)
+            if service == KeychainService.defaultServiceName { continue }
+            if let value = KeychainService.read(service: service) {
+                writeCredentials(value, for: account.name)
+            }
+        }
+        // Also seed the currently-active slot from the default entry — its
+        // token is authoritative for whoever is live right now.
+        if let current = currentAccountName,
+           !fm.fileExists(atPath: credentialsFile(for: current).path) {
+            captureDefaultKeychain(for: current)
+        }
     }
 
     static func slugify(_ input: String) -> String {
@@ -167,6 +223,7 @@ final class AccountManager: ObservableObject {
             try? fm.removeItem(at: destDir)
             try fm.copyItem(at: claudeDir, to: destDir)
         }
+        captureDefaultKeychain(for: safe)
         writeCurrentMarker(safe)
         announce("Saved account: \(safe)")
         refresh()
@@ -247,6 +304,7 @@ final class AccountManager: ObservableObject {
         }
         do {
             try io.importFromExternal(sourceDir: targetDir, as: accountName)
+            seedCredentialsFromConfigDir(targetDir, for: accountName)
             announce("Login complete — imported '\(accountName)'.")
             refresh()
         } catch {
@@ -267,6 +325,11 @@ final class AccountManager: ObservableObject {
                   accounts.contains(where: { $0.name == n }) else { return nil }
             return n
         }()
+        // Snapshot the outgoing account's live token (may have refreshed since
+        // last switch) before we overwrite the default Keychain entry.
+        if let outgoing = savedCurrent {
+            captureDefaultKeychain(for: outgoing)
+        }
         let plan = SwitchPlan(
             configPath: claudeConfig,
             dirPath: claudeDir,
@@ -281,15 +344,32 @@ final class AccountManager: ObservableObject {
         try await Task.detached(priority: .userInitiated) {
             try AccountManager.performSwap(plan)
         }.value
+        restoreKeychain(for: account.name)
         writeCurrentMarker(account.name)
         announce("Switched to: \(account.name)")
         refresh()
+    }
+
+    /// Loads the target account's saved token into `Claude Code-credentials`.
+    /// If no sidecar exists, warns loudly — the file swap alone will leave
+    /// `/usage` pointing at whoever last logged in.
+    private func restoreKeychain(for name: String) {
+        guard let value = readCredentials(for: name) else {
+            announce("No saved keychain token for \(name) — /usage may report the wrong account. Re-login once to seed it.")
+            return
+        }
+        do {
+            try KeychainService.write(service: KeychainService.defaultServiceName, value: value)
+        } catch {
+            announce("Keychain update failed: \(error.localizedDescription)")
+        }
     }
 
     func remove(_ account: Account) throws {
         try? fm.removeItem(at: account.jsonPath)
         try? fm.removeItem(at: account.dirPath)
         try? fm.removeItem(at: backupDir.appendingPathComponent("\(account.name).usage.json"))
+        try? fm.removeItem(at: credentialsFile(for: account.name))
         if currentAccountName == account.name {
             writeCurrentMarker(nil)
         }
@@ -309,6 +389,7 @@ final class AccountManager: ObservableObject {
                 try? fm.removeItem(at: slotDir)
                 try? fm.copyItem(at: claudeDir, to: slotDir)
             }
+            captureDefaultKeychain(for: currentName)
         }
         try? fm.removeItem(at: claudeConfig)
         try? fm.removeItem(at: claudeDir)
@@ -328,6 +409,12 @@ final class AccountManager: ObservableObject {
         try fm.moveItem(at: account.jsonPath, to: newJson)
         if fm.fileExists(atPath: account.dirPath.path) {
             try fm.moveItem(at: account.dirPath, to: newDir)
+        }
+        let oldCreds = credentialsFile(for: account.name)
+        let newCreds = credentialsFile(for: safe)
+        if fm.fileExists(atPath: oldCreds.path) {
+            try? fm.removeItem(at: newCreds)
+            try? fm.moveItem(at: oldCreds, to: newCreds)
         }
         if currentAccountName == account.name {
             writeCurrentMarker(safe)
@@ -427,14 +514,27 @@ final class AccountManager: ObservableObject {
 
     func importFromExternal(_ source: ExternalSource, as name: String) throws {
         try io.importFromExternal(sourceDir: source.url, as: name)
+        seedCredentialsFromConfigDir(source.url, for: name)
         announce("Imported \(source.variant) → \(name)")
         refresh()
     }
 
     func importFromDirectory(_ dir: URL, as name: String) throws {
         try io.importFromExternal(sourceDir: dir, as: name)
+        seedCredentialsFromConfigDir(dir, for: name)
         announce("Imported \(dir.lastPathComponent) → \(name)")
         refresh()
+    }
+
+    /// Reads the Keychain entry that Claude Code wrote for a specific config
+    /// dir (the alias / per-account dir flow) and saves it as this account's
+    /// sidecar, so future switches can restore the right token.
+    private func seedCredentialsFromConfigDir(_ dir: URL, for name: String) {
+        let service = KeychainService.serviceName(forConfigDir: dir.path)
+        if service == KeychainService.defaultServiceName { return }
+        if let value = KeychainService.read(service: service) {
+            writeCredentials(value, for: name)
+        }
     }
 
     func importFromArchive(_ url: URL, as name: String) throws {
