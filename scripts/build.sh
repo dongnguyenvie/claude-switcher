@@ -12,7 +12,7 @@ cd "$ROOT"
 
 APP_NAME="ClaudeSwitcher"
 BUNDLE_ID="com.inolan.claude-switcher"
-VERSION="1.0"
+VERSION="0.1.1"
 OUT_DIR="$ROOT/build"
 APP_BUNDLE="$OUT_DIR/${APP_NAME}.app"
 
